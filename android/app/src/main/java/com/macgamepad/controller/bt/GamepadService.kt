@@ -1,10 +1,14 @@
 package com.macgamepad.controller.bt
 
 import android.annotation.SuppressLint
-import android.app.*
-import android.bluetooth.*
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -12,21 +16,41 @@ import android.hardware.SensorManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.macgamepad.controller.MainActivity
-import com.macgamepad.controller.R
 import com.macgamepad.controller.input.InputState
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
 /**
- * Foreground Service that manages the Bluetooth connection and input transmission.
- * Implements SensorEventListener to provide real-time gyroscope mouse/stick steering aiming.
+ * Service that owns the Bluetooth HID session and sends input reports.
+ *
+ * Lifecycle:
+ *  - The activity only *binds* to this service. Nothing Bluetooth-related or
+ *    foreground-related happens until [startSession], which the activity calls
+ *    after the Bluetooth permissions are granted. (Starting a
+ *    `connectedDevice` foreground service without BLUETOOTH_CONNECT throws a
+ *    SecurityException on Android 14+, which crashed the app at launch.)
+ *  - [startSession] promotes the service to foreground so the controller keeps
+ *    working while the screen is off or another app is open.
+ *
+ * Threading: all HID reports are sent from one dedicated thread. Input updates
+ * only store the latest state and wake that thread, so the newest state is
+ * always delivered (no dropped releases) and reports never pile up.
  */
 class GamepadService : Service(), SensorEventListener {
 
@@ -34,7 +58,11 @@ class GamepadService : Service(), SensorEventListener {
         private const val TAG = "GamepadService"
         private const val NOTIFICATION_ID = 901
         private const val CHANNEL_ID = "macgamepad_service_channel"
-        private const val REPORT_INTERVAL_MS = 8L // 125Hz
+
+        /** Minimum spacing between reports (125 Hz), keeps the BT queue from saturating. */
+        private const val MIN_REPORT_INTERVAL_MS = 8L
+        /** Idle keep-alive interval in gamepad mode. */
+        private const val HEARTBEAT_INTERVAL_MS = 200L
 
         enum class Mode {
             GAMEPAD,
@@ -42,134 +70,238 @@ class GamepadService : Service(), SensorEventListener {
         }
     }
 
-    private val binder = LocalBinder()
-
-    private val _mode = MutableStateFlow(Mode.GAMEPAD)
-    val mode: StateFlow<Mode> = _mode.asStateFlow()
-
-    // Configurable Preferences
-    @Volatile var sensitivity: Float = 1.0f
-    @Volatile var deadZone: Float = 0.15f
-    @Volatile var gyroEnabled: Boolean = false
-
-    // Gyroscope tracking accumulator variables
-    private var sensorManager: SensorManager? = null
-    private var gyroSensor: Sensor? = null
-    @Volatile private var gyroAccumX = 0f
-    @Volatile private var gyroAccumY = 0f
-
-    // BT Gamepad Service helper
-    lateinit var btService: BluetoothGamepadService
-    private var serviceJob: Job? = null
-    private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-
-    // Volatile state accessed by the high-speed sending thread
-    @Volatile
-    private var currentInputState = InputState()
-
-    @Volatile
-    private var lastSentState: InputState? = null
-    private var heartbeatCount = 0
-
     inner class LocalBinder : Binder() {
         fun getService(): GamepadService = this@GamepadService
     }
 
+    private val binder = LocalBinder()
+
+    private val _mode = kotlinx.coroutines.flow.MutableStateFlow(Mode.GAMEPAD)
+    val mode: kotlinx.coroutines.flow.StateFlow<Mode> = _mode
+
+    @Volatile var sensitivity: Float = 1.0f
+    @Volatile var deadZone: Float = 0.15f
+    @Volatile var gyroEnabled: Boolean = false
+
+    private var sensorManager: SensorManager? = null
+    private var gyroSensor: Sensor? = null
+    private val gyroLock = Any()
+    private var gyroAccumX = 0f
+    private var gyroAccumY = 0f
+    private var gyroListening = false
+
+    lateinit var btService: BluetoothGamepadService
+        private set
+
+    private lateinit var senderExecutor: java.util.concurrent.ExecutorService
+    private lateinit var senderDispatcher: ExecutorCoroutineDispatcher
+    private lateinit var serviceScope: CoroutineScope
+    private var senderJob: Job? = null
+    private val inputSignal = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile private var currentInputState = InputState()
+    @Volatile private var isForeground = false
+    @Volatile private var sessionActive = false
+
     override fun onCreate() {
         super.onCreate()
-        Log.i(TAG, "Creating GamepadService...")
+        Log.i(TAG, "Creating GamepadService")
         createNotificationChannel()
         btService = BluetoothGamepadService(applicationContext)
+        if (hasBluetoothConnectPermission()) btService.restoreNameIfPending()
+        senderExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "hid-sender").apply { priority = Thread.MAX_PRIORITY }
+        }
+        senderDispatcher = senderExecutor.asCoroutineDispatcher()
+        serviceScope = CoroutineScope(SupervisorJob() + senderDispatcher)
 
-        // Initialize Gyroscope sensor APIs
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Log.i(TAG, "Starting GamepadService as Foreground Service...")
-        startForeground(NOTIFICATION_ID, createNotification())
-        return START_STICKY
+        if (!sessionActive) {
+            // Started without a session (e.g. restarted by the system): nothing to do.
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        promoteToForeground()
+        return START_NOT_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder {
-        return binder
-    }
+    override fun onBind(intent: Intent?): IBinder = binder
 
-    /**
-     * Start the Bluetooth HID connection session.
-     */
+    private fun hasBluetoothConnectPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    // ================================================================
+    // Session control
+    // ================================================================
+
+    /** Start the Bluetooth HID session. Call only after permissions are granted. */
     fun startSession() {
+        sessionActive = true
+        try {
+            // Plain startService (the app is in the foreground when the user taps
+            // Connect). onStartCommand then *tries* to go foreground. Unlike
+            // startForegroundService, a refused promotion here can never turn
+            // into a "did not call startForeground" crash.
+            startService(Intent(this, GamepadService::class.java))
+        } catch (e: Exception) {
+            // Background-start limits or OEM policy. The session still works while the app is open.
+            Log.w(TAG, "Could not start service", e)
+        }
         btService.setMode(_mode.value)
         btService.initialize()
-        startTransmissionLoop()
+        startSender()
     }
 
-    /**
-     * Terminate the session and release Bluetooth bindings.
-     */
+    /** Stop the session, release Bluetooth and leave the foreground state. */
     fun stopSession() {
-        stopTransmissionLoop()
+        sessionActive = false
+        stopSender()
         btService.shutdown()
+        leaveForeground()
+        stopSelf()
     }
 
-    /**
-     * Set the emulation mode (Gamepad or Keyboard).
-     * Since we always register the unified descriptor (keyboard + mouse + gamepad),
-     * mode switching only needs to restart the transmission loop — no BT re-registration.
-     */
     fun setMode(newMode: Mode) {
         if (_mode.value == newMode) return
         Log.i(TAG, "Switching mode to: $newMode")
-        stopTransmissionLoop()
         _mode.value = newMode
         btService.setMode(newMode)
-        startTransmissionLoop()
+        // Release everything held in the previous mode.
+        currentInputState = InputState()
+        inputSignal.trySend(Unit)
     }
 
-    /**
-     * Update configuration preferences dynamically from ViewModel.
-     */
-    fun updatePreferences(sens: Float, dz: Float, gyro: Boolean) {
-        Log.i(TAG, "Updating preferences: sens=$sens, dz=$dz, gyro=$gyro")
+    fun updatePreferences(sens: Float, dz: Float, gyro: Boolean, autoReconnect: Boolean) {
         sensitivity = sens
         deadZone = dz
-        val gyroChanged = gyroEnabled != gyro
+        btService.autoReconnect = autoReconnect
+        val changed = gyroEnabled != gyro
         gyroEnabled = gyro
+        if (changed && senderJob?.isActive == true) {
+            if (gyro) registerGyroListener() else unregisterGyroListener()
+        }
+    }
 
-        if (gyroChanged) {
-            if (gyroEnabled) {
-                registerGyroListener()
-            } else {
-                unregisterGyroListener()
+    /** Store the newest input state and wake the sender. Safe to call from any thread. */
+    fun updateInputState(state: InputState) {
+        currentInputState = state
+        inputSignal.trySend(Unit)
+    }
+
+    // ================================================================
+    // Sender loop
+    // ================================================================
+
+    private fun startSender() {
+        if (senderJob?.isActive == true) return
+        if (gyroEnabled) registerGyroListener()
+        senderJob = serviceScope.launch {
+            val keyboardBuffer = ByteBuffer.allocate(KeyboardHidDescriptor.KEYBOARD_REPORT_SIZE)
+            val mouseBuffer = ByteBuffer.allocate(KeyboardHidDescriptor.MOUSE_REPORT_SIZE)
+            var lastSentKeys: List<Byte> = emptyList()
+            var mouseWasMoving = false
+            var lastSendAt = 0L
+            var wasConnected = false
+
+            while (isActive) {
+                val continuous = gyroEnabled || _mode.value == Mode.KEYBOARD
+                val wait = if (continuous) MIN_REPORT_INTERVAL_MS else HEARTBEAT_INTERVAL_MS
+                withTimeoutOrNull(wait) { inputSignal.receive() }
+
+                val connected =
+                    btService.connectionState.value == BluetoothGamepadService.ConnectionState.CONNECTED
+                if (!connected) {
+                    wasConnected = false
+                    lastSentKeys = emptyList()
+                    mouseWasMoving = false
+                    drainGyro()
+                    continue
+                }
+
+                // Respect the minimum report spacing.
+                val sinceLast = SystemClock.elapsedRealtime() - lastSendAt
+                if (sinceLast < MIN_REPORT_INTERVAL_MS) delay(MIN_REPORT_INTERVAL_MS - sinceLast)
+
+                val state = currentInputState
+                val (gx, gy) = drainGyro()
+
+                when (_mode.value) {
+                    Mode.GAMEPAD -> {
+                        val out = if (gyroEnabled && (gx != 0f || gy != 0f)) {
+                            state.copy(
+                                rightStickX = (state.rightStickX + gx / 60f).coerceIn(-1f, 1f),
+                                rightStickY = (state.rightStickY + gy / 60f).coerceIn(-1f, 1f)
+                            )
+                        } else state
+                        btService.sendReport(out)
+                    }
+                    Mode.KEYBOARD -> {
+                        val keys = getKeyboardKeys(state)
+                        if (keys != lastSentKeys || !wasConnected) {
+                            sendKeyboardReport(keys, keyboardBuffer)
+                            lastSentKeys = keys
+                        }
+                        val stickX = if (gyroEnabled) state.rightStickX * 32f * sensitivity else 0f
+                        val stickY = if (gyroEnabled) state.rightStickY * 32f * sensitivity else 0f
+                        val dx = (stickX + gx).toInt().coerceIn(-127, 127)
+                        val dy = (stickY + gy).toInt().coerceIn(-127, 127)
+                        if (dx != 0 || dy != 0) {
+                            sendMouseReport(dx.toByte(), dy.toByte(), 0, mouseBuffer)
+                            mouseWasMoving = true
+                        } else if (mouseWasMoving) {
+                            sendMouseReport(0, 0, 0, mouseBuffer)
+                            mouseWasMoving = false
+                        }
+                    }
+                }
+                wasConnected = true
+                lastSendAt = SystemClock.elapsedRealtime()
             }
         }
     }
 
+    private fun stopSender() {
+        senderJob?.cancel()
+        senderJob = null
+        unregisterGyroListener()
+        currentInputState = InputState()
+    }
+
+    // ================================================================
+    // Gyroscope
+    // ================================================================
+
     private fun registerGyroListener() {
         val manager = sensorManager ?: return
         val sensor = gyroSensor ?: return
-        Log.i(TAG, "Registering gyroscope sensor listener")
-        manager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
+        if (gyroListening) return
+        gyroListening = manager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
     }
 
     private fun unregisterGyroListener() {
-        val manager = sensorManager ?: return
-        Log.i(TAG, "Unregistering gyroscope sensor listener")
-        manager.unregisterListener(this)
+        if (gyroListening) sensorManager?.unregisterListener(this)
+        gyroListening = false
+        drainGyro()
+    }
+
+    private fun drainGyro(): Pair<Float, Float> = synchronized(gyroLock) {
+        val r = gyroAccumX to gyroAccumY
         gyroAccumX = 0f
         gyroAccumY = 0f
+        r
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
-        if (event == null || !gyroEnabled) return
-        if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
-            // event.values[0] = pitch (rotation around X-axis) -> Y movement
-            // event.values[1] = yaw (rotation around Y-axis) -> X movement
-            val pitch = event.values[0]
-            val yaw = event.values[1]
-
-            // Accumulate relative delta, scaling by sensitivity
+        if (event == null || !gyroEnabled || event.sensor.type != Sensor.TYPE_GYROSCOPE) return
+        val pitch = event.values[0]
+        val yaw = event.values[1]
+        synchronized(gyroLock) {
             gyroAccumX += -yaw * 160f * sensitivity
             gyroAccumY += -pitch * 160f * sensitivity
         }
@@ -177,35 +309,17 @@ class GamepadService : Service(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    /**
-     * Update the target input state.
-     */
-    fun updateInputState(state: InputState) {
-        currentInputState = state
-        if (_mode.value == Companion.Mode.GAMEPAD && btService.connectionState.value == BluetoothGamepadService.ConnectionState.CONNECTED) {
-            var finalState = state
-            if (gyroEnabled) {
-                val rsX = (state.rightStickX + (gyroAccumX / 60f)).coerceIn(-1f, 1f)
-                val rsY = (state.rightStickY + (gyroAccumY / 60f)).coerceIn(-1f, 1f)
-                gyroAccumX = 0f
-                gyroAccumY = 0f
-                finalState = state.copy(rightStickX = rsX, rightStickY = rsY)
-            }
-            btService.sendReport(finalState)
-        }
-    }
-
-    private var lastSentKeys: List<Byte> = emptyList()
+    // ================================================================
+    // Keyboard / mouse reports
+    // ================================================================
 
     private fun getKeyboardKeys(state: InputState): List<Byte> {
         val keys = mutableListOf<Byte>()
-        // Map Left stick to WASD digital zones
         if (state.leftStickY < -0.4f) keys.add(KeyboardHidDescriptor.Keycodes.W)
         if (state.leftStickY > 0.4f) keys.add(KeyboardHidDescriptor.Keycodes.S)
         if (state.leftStickX < -0.4f) keys.add(KeyboardHidDescriptor.Keycodes.A)
         if (state.leftStickX > 0.4f) keys.add(KeyboardHidDescriptor.Keycodes.D)
 
-        // If gyroscope is disabled, map Right Stick to I/K/J/L keys for native camera/aiming look
         if (!gyroEnabled) {
             if (state.rightStickY < -0.4f) keys.add(KeyboardHidDescriptor.Keycodes.I)
             if (state.rightStickY > 0.4f) keys.add(KeyboardHidDescriptor.Keycodes.K)
@@ -213,179 +327,94 @@ class GamepadService : Service(), SensorEventListener {
             if (state.rightStickX > 0.4f) keys.add(KeyboardHidDescriptor.Keycodes.L)
         }
 
-        // Map D-pad to Arrow Keys
         if (state.dpadUp) keys.add(KeyboardHidDescriptor.Keycodes.UP)
         if (state.dpadDown) keys.add(KeyboardHidDescriptor.Keycodes.DOWN)
         if (state.dpadLeft) keys.add(KeyboardHidDescriptor.Keycodes.LEFT)
         if (state.dpadRight) keys.add(KeyboardHidDescriptor.Keycodes.RIGHT)
 
-        // Map Face Buttons to Ryujinx/Astris default keys
-        if (state.buttonA) keys.add(KeyboardHidDescriptor.Keycodes.Z)       // Switch A -> Keyboard Z
-        if (state.buttonB) keys.add(KeyboardHidDescriptor.Keycodes.X)       // Switch B -> Keyboard X
-        if (state.buttonX) keys.add(KeyboardHidDescriptor.Keycodes.C)       // Switch X -> Keyboard C
-        if (state.buttonY) keys.add(KeyboardHidDescriptor.Keycodes.V)       // Switch Y -> Keyboard V
+        if (state.buttonA) keys.add(KeyboardHidDescriptor.Keycodes.Z)
+        if (state.buttonB) keys.add(KeyboardHidDescriptor.Keycodes.X)
+        if (state.buttonX) keys.add(KeyboardHidDescriptor.Keycodes.C)
+        if (state.buttonY) keys.add(KeyboardHidDescriptor.Keycodes.V)
 
-        // Map shoulder bumpers
-        if (state.buttonL1) keys.add(KeyboardHidDescriptor.Keycodes.E)      // L -> Keyboard E
-        if (state.buttonR1) keys.add(KeyboardHidDescriptor.Keycodes.U)      // R -> Keyboard U
+        if (state.buttonL1) keys.add(KeyboardHidDescriptor.Keycodes.E)
+        if (state.buttonR1) keys.add(KeyboardHidDescriptor.Keycodes.U)
 
-        // Map analog triggers (digital mapping threshold in Keyboard Mode)
-        if (state.leftTrigger > 0.4f) keys.add(KeyboardHidDescriptor.Keycodes.Q)   // ZL -> Keyboard Q
-        if (state.rightTrigger > 0.4f) keys.add(KeyboardHidDescriptor.Keycodes.O)  // ZR -> Keyboard O
+        if (state.leftTrigger > 0.4f) keys.add(KeyboardHidDescriptor.Keycodes.Q)
+        if (state.rightTrigger > 0.4f) keys.add(KeyboardHidDescriptor.Keycodes.O)
 
-        // Map L3/R3 clicks
-        if (state.buttonL3) keys.add(KeyboardHidDescriptor.Keycodes.F)      // L3 -> Keyboard F
-        if (state.buttonR3) keys.add(KeyboardHidDescriptor.Keycodes.H)      // R3 -> Keyboard H
+        if (state.buttonL3) keys.add(KeyboardHidDescriptor.Keycodes.F)
+        if (state.buttonR3) keys.add(KeyboardHidDescriptor.Keycodes.H)
 
-        // Map System buttons (+ / -)
-        if (state.buttonStart) keys.add(KeyboardHidDescriptor.Keycodes.EQUALS)  // Start (+) -> Keyboard =
-        if (state.buttonSelect) keys.add(KeyboardHidDescriptor.Keycodes.MINUS)  // Select (-) -> Keyboard -
-        
-        return keys
+        if (state.buttonStart) keys.add(KeyboardHidDescriptor.Keycodes.EQUALS)
+        if (state.buttonSelect) keys.add(KeyboardHidDescriptor.Keycodes.MINUS)
+
+        // A boot keyboard report carries at most 6 keys.
+        return if (keys.size > 6) keys.subList(0, 6).toList() else keys
     }
 
-    // ================================================================
-    // High-speed transmission loop (125Hz)
-    // ================================================================
-    private fun startTransmissionLoop() {
-        if (serviceJob?.isActive == true) return
-        if (gyroEnabled) {
-            registerGyroListener()
-        }
-
-        serviceJob = serviceScope.launch {
-            Log.i(TAG, "Starting high-frequency report loop...")
-            val keyboardBuffer = ByteBuffer.allocate(8)
-            val mouseBuffer = ByteBuffer.allocate(4)
-
-            // Tracks if mouse was previously moving to send a final stop report
-            var mouseWasMoving = false
-
-            while (isActive) {
-                if (btService.connectionState.value == BluetoothGamepadService.ConnectionState.CONNECTED) {
-                    val state = currentInputState
-                    val last = lastSentState
-
-                    when (_mode.value) {
-                        Mode.GAMEPAD -> {
-                            // Active inputs are sent instantly in updateInputState() for zero latency.
-                            // We only send a heartbeat report here every 25 iterations (~200ms) to maintain the Bluetooth link.
-                            if (heartbeatCount >= 25) {
-                                btService.sendReport(state)
-                                heartbeatCount = 0
-                            } else {
-                                heartbeatCount++
-                            }
-                        }
-                        Mode.KEYBOARD -> {
-                            val keys = getKeyboardKeys(state)
-                            val keysChanged = keys != lastSentKeys
-
-                            if (keysChanged || heartbeatCount >= 50) {
-                                sendKeyboardReport(keys, keyboardBuffer)
-                                lastSentKeys = keys
-                                heartbeatCount = 0
-                            } else {
-                                heartbeatCount++
-                            }
-
-                            // Compute mouse movements (only map right stick to mouse if gyro is enabled, otherwise it maps to keyboard IKJL keys)
-                            val stickX = if (gyroEnabled) state.rightStickX * 32f * sensitivity else 0f
-                            val stickY = if (gyroEnabled) state.rightStickY * 32f * sensitivity else 0f
-                            
-                            val dx = (stickX + gyroAccumX).toInt().coerceIn(-127, 127)
-                            val dy = (stickY + gyroAccumY).toInt().coerceIn(-127, 127)
-                            
-                            // Reset gyro deltas after consumption
-                            gyroAccumX = 0f
-                            gyroAccumY = 0f
-
-                            val isMoving = dx != 0 || dy != 0
-                            if (isMoving) {
-                                sendMouseReportDirect(dx.toByte(), dy.toByte(), 0x00.toByte(), mouseBuffer)
-                                mouseWasMoving = true
-                            } else if (mouseWasMoving) {
-                                // Send one final zeroed mouse report to stop movement drift
-                                sendMouseReportDirect(0, 0, 0x00.toByte(), mouseBuffer)
-                                mouseWasMoving = false
-                            }
-                        }
-                    }
-                }
-                delay(REPORT_INTERVAL_MS)
-            }
-        }
-    }
-
-    private fun stopTransmissionLoop() {
-        serviceJob?.cancel()
-        serviceJob = null
-        unregisterGyroListener()
-    }
-
-    // ================================================================
-    // Keyboard and Mouse Mapping & Report Sending
-    // ================================================================
-
-    @SuppressLint("MissingPermission")
     private fun sendKeyboardReport(keys: List<Byte>, buffer: ByteBuffer) {
         buffer.clear()
-        // Byte 0: Modifier keys
-        buffer.put(0x00.toByte())
-
-        // Byte 1: Reserved
-        buffer.put(0x00.toByte())
-
-        // Bytes 2-7: Up to 6 keycodes
-        for (i in 0 until 6) {
-            if (i < keys.size) {
-                buffer.put(keys[i])
-            } else {
-                buffer.put(KeyboardHidDescriptor.Keycodes.NONE)
-            }
-        }
-
-        btService.sendRawReport(KeyboardHidDescriptor.KEYBOARD_REPORT_ID.toInt(), buffer.array())
+        buffer.put(0x00) // modifiers
+        buffer.put(0x00) // reserved
+        for (i in 0 until 6) buffer.put(keys.getOrElse(i) { KeyboardHidDescriptor.Keycodes.NONE })
+        btService.sendRawReport(KeyboardHidDescriptor.KEYBOARD_REPORT_ID.toInt(), buffer.array().copyOf())
     }
 
-    @SuppressLint("MissingPermission")
-    fun sendMouseReportDirect(dx: Byte, dy: Byte, buttons: Byte, buffer: ByteBuffer) {
+    private fun sendMouseReport(dx: Byte, dy: Byte, buttons: Byte, buffer: ByteBuffer) {
         buffer.clear()
-        // Byte 0: Buttons
         buffer.put(buttons)
-
-        // Byte 1: Relative X (-127..127)
         buffer.put(dx)
-
-        // Byte 2: Relative Y (-127..127)
         buffer.put(dy)
-
-        // Byte 3: Wheel
-        buffer.put(0x00.toByte())
-
-        btService.sendRawReport(KeyboardHidDescriptor.MOUSE_REPORT_ID.toInt(), buffer.array())
+        buffer.put(0x00) // wheel
+        btService.sendRawReport(KeyboardHidDescriptor.MOUSE_REPORT_ID.toInt(), buffer.array().copyOf())
     }
 
-    @SuppressLint("MissingPermission")
+    /** Touchpad drag (PS5 skin). Runs on the sender thread. */
     fun sendMouseMovement(dx: Float, dy: Float) {
-        val mouseBuffer = ByteBuffer.allocate(4)
         val rx = (dx * sensitivity).toInt().coerceIn(-127, 127).toByte()
         val ry = (dy * sensitivity).toInt().coerceIn(-127, 127).toByte()
-        sendMouseReportDirect(rx, ry, 0x00.toByte(), mouseBuffer)
+        if (rx.toInt() == 0 && ry.toInt() == 0) return
+        serviceScope.launch {
+            sendMouseReport(rx, ry, 0, ByteBuffer.allocate(KeyboardHidDescriptor.MOUSE_REPORT_SIZE))
+        }
     }
 
+    /** Touchpad tap (PS5 skin): left click. */
     fun triggerMouseClick() {
         serviceScope.launch {
-            val mouseBuffer = ByteBuffer.allocate(4)
-            sendMouseReportDirect(0, 0, 0x01.toByte(), mouseBuffer)
+            val buffer = ByteBuffer.allocate(KeyboardHidDescriptor.MOUSE_REPORT_SIZE)
+            sendMouseReport(0, 0, 0x01, buffer)
             delay(50)
-            sendMouseReportDirect(0, 0, 0x00.toByte(), mouseBuffer)
+            sendMouseReport(0, 0, 0x00, buffer)
         }
     }
 
     // ================================================================
-    // Service Notification
+    // Foreground notification
     // ================================================================
+
+    @SuppressLint("InlinedApi")
+    private fun promoteToForeground() {
+        if (isForeground) return
+        try {
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            } else 0
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, createNotification(), type)
+            isForeground = true
+        } catch (e: Exception) {
+            // SecurityException (missing BT permission) or
+            // ForegroundServiceStartNotAllowedException: keep running as a bound service.
+            Log.w(TAG, "startForeground refused", e)
+        }
+    }
+
+    private fun leaveForeground() {
+        if (!isForeground) return
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        isForeground = false
+    }
 
     private fun createNotification(): Notification {
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -395,12 +424,12 @@ class GamepadService : Service(), SensorEventListener {
             this, 0, intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MacGamepad Connected")
-            .setContentText("Emulating native controller via Bluetooth HID")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth) // Use system icon for compatibility
+            .setContentTitle("MacGamepad is active")
+            .setContentText("Acting as a Bluetooth game controller")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(pendingIntent)
+            .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
@@ -413,17 +442,19 @@ class GamepadService : Service(), SensorEventListener {
                 "MacGamepad Connection Service",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps Bluetooth controller connection alive in background"
+                description = "Keeps the Bluetooth controller connection alive in the background"
             }
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .createNotificationChannel(channel)
         }
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        stopTransmissionLoop()
-        btService.shutdown()
+        sessionActive = false
+        stopSender()
+        btService.release()
         serviceScope.cancel()
+        senderExecutor.shutdown()
+        super.onDestroy()
     }
 }

@@ -97,70 +97,71 @@ object KeyboardHidDescriptor {
 
         // ============================================================
         // Gamepad (Report ID 3)
+        //
+        // Laid out for the browser Gamepad API. A generic Bluetooth gamepad
+        // gets no vendor-specific mapping in Chrome on macOS, so Chrome builds
+        // the Gamepad object straight from the HID usages:
+        //   axes[usage - 0x30], buttons[buttonUsage - 1].
+        // Using X, Y, Z, Rx for the two sticks puts them at axes 0-3, and
+        // buttons 1-17 in standard order put every button (including the
+        // D-pad, which has no hat switch here) at its W3C standard index.
+        // Analog trigger travel is also exposed at axes 4-5 (Ry, Rz).
         // ============================================================
         0x05, 0x01,             // USAGE_PAGE (Generic Desktop)
         0x09, 0x05,             // USAGE (Game Pad)
         0xA1.toByte(), 0x01,    // COLLECTION (Application)
         0x85.toByte(), GAMEPAD_REPORT_ID, // REPORT_ID (3)
 
-        // Left Stick (X, Y)
+        // Sticks: X=LX (axis 0), Y=LY (1), Z=RX (2), Rx=RY (3)
         0x05, 0x01,             //   USAGE_PAGE (Generic Desktop)
         0x09, 0x30,             //   USAGE (X)
         0x09, 0x31,             //   USAGE (Y)
-        0x16, 0x01, 0x80.toByte(), //   LOGICAL_MINIMUM (-32767)
-        0x26, 0xFF.toByte(), 0x7F, //   LOGICAL_MAXIMUM (32767)
-        0x75, 0x10,             //   REPORT_SIZE (16)
-        0x95.toByte(), 0x02,    //   REPORT_COUNT (2)
-        0x81.toByte(), 0x02,    //   INPUT (Data, Variable, Absolute)
-
-        // Right Stick (Rx, Ry)
-        0x09, 0x33,             //   USAGE (Rx)
-        0x09, 0x34,             //   USAGE (Ry)
-        0x16, 0x01, 0x80.toByte(), //   LOGICAL_MINIMUM (-32767)
-        0x26, 0xFF.toByte(), 0x7F, //   LOGICAL_MAXIMUM (32767)
-        0x75, 0x10,             //   REPORT_SIZE (16)
-        0x95.toByte(), 0x02,    //   REPORT_COUNT (2)
-        0x81.toByte(), 0x02,    //   INPUT (Data, Variable, Absolute)
-
-        // Hat switch (D-Pad)
-        0x05, 0x01,             //   USAGE_PAGE (Generic Desktop)
-        0x09, 0x39,             //   USAGE (Hat Switch)
-        0x15, 0x00,             //   LOGICAL_MINIMUM (0)
-        0x25, 0x07,             //   LOGICAL_MAXIMUM (7)
-        0x35, 0x00,             //   PHYSICAL_MINIMUM (0)
-        0x46, 0x3B, 0x01,      //   PHYSICAL_MAXIMUM (315 degrees)
-        0x65, 0x14,             //   UNIT (Degrees)
-        0x75, 0x04,             //   REPORT_SIZE (4)
-        0x95.toByte(), 0x01,    //   REPORT_COUNT (1)
-        0x81.toByte(), 0x42,    //   INPUT (Data, Variable, Absolute, Null State)
-
-        // 4-bit padding after D-pad
-        0x75, 0x04,             //   REPORT_SIZE (4)
-        0x95.toByte(), 0x01,    //   REPORT_COUNT (1)
-        0x81.toByte(), 0x03,    //   INPUT (Const, Var, Abs)
-
-        // Buttons
-        0x05, 0x09,             //   USAGE_PAGE (Button)
-        0x19, 0x01,             //   USAGE_MINIMUM (Button 1)
-        0x29, 0x10,             //   USAGE_MAXIMUM (Button 16)
-        0x15, 0x00,             //   LOGICAL_MINIMUM (0)
-        0x25, 0x01,             //   LOGICAL_MAXIMUM (1)
-        0x75, 0x01,             //   REPORT_SIZE (1)
-        0x95.toByte(), 0x10,    //   REPORT_COUNT (16)
-        0x81.toByte(), 0x02,    //   INPUT (Data, Var, Abs)
-
-        // Triggers (Z/Rz)
-        0x05, 0x01,             //   USAGE_PAGE (Generic Desktop)
         0x09, 0x32,             //   USAGE (Z)
+        0x09, 0x33,             //   USAGE (Rx)
+        0x16, 0x01, 0x80.toByte(), //   LOGICAL_MINIMUM (-32767)
+        0x26, 0xFF.toByte(), 0x7F, //   LOGICAL_MAXIMUM (32767)
+        0x75, 0x10,             //   REPORT_SIZE (16)
+        0x95.toByte(), 0x04,    //   REPORT_COUNT (4)
+        0x81.toByte(), 0x02,    //   INPUT (Data, Variable, Absolute)
+
+        // Analog triggers: Ry=L2 (axis 4), Rz=R2 (axis 5)
+        0x09, 0x34,             //   USAGE (Ry)
         0x09, 0x35,             //   USAGE (Rz)
         0x15, 0x00,             //   LOGICAL_MINIMUM (0)
         0x26, 0xFF.toByte(), 0x00, //   LOGICAL_MAXIMUM (255)
         0x75, 0x08,             //   REPORT_SIZE (8)
         0x95.toByte(), 0x02,    //   REPORT_COUNT (2)
-        0x81.toByte(), 0x02,    //   INPUT (Data, Var, Abs)
+        0x81.toByte(), 0x02,    //   INPUT (Data, Variable, Absolute)
+
+        // 17 buttons in W3C standard order (see InputState.standardButtonBitmask)
+        0x05, 0x09,             //   USAGE_PAGE (Button)
+        0x19, 0x01,             //   USAGE_MINIMUM (Button 1)
+        0x29, 0x11,             //   USAGE_MAXIMUM (Button 17)
+        0x15, 0x00,             //   LOGICAL_MINIMUM (0)
+        0x25, 0x01,             //   LOGICAL_MAXIMUM (1)
+        0x75, 0x01,             //   REPORT_SIZE (1)
+        0x95.toByte(), 0x11,    //   REPORT_COUNT (17)
+        0x81.toByte(), 0x02,    //   INPUT (Data, Variable, Absolute)
+
+        // 7-bit padding to a whole byte
+        0x75, 0x07,             //   REPORT_SIZE (7)
+        0x95.toByte(), 0x01,    //   REPORT_COUNT (1)
+        0x81.toByte(), 0x03,    //   INPUT (Constant, Variable, Absolute)
 
         0xC0.toByte()           // END_COLLECTION
     )
+
+    /** Payload sizes (excluding the report ID byte) for each input report. */
+    const val KEYBOARD_REPORT_SIZE = 8
+    const val MOUSE_REPORT_SIZE = 4
+    const val GAMEPAD_REPORT_SIZE = 13
+
+    fun reportSize(reportId: Int): Int? = when (reportId) {
+        KEYBOARD_REPORT_ID.toInt() -> KEYBOARD_REPORT_SIZE
+        MOUSE_REPORT_ID.toInt() -> MOUSE_REPORT_SIZE
+        GAMEPAD_REPORT_ID.toInt() -> GAMEPAD_REPORT_SIZE
+        else -> null
+    }
 
     object Keycodes {
         const val NONE: Byte = 0x00

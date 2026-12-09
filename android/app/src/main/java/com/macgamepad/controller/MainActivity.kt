@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -20,6 +22,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -117,19 +122,19 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        // Start Foreground Service so it stays alive
-        Intent(this, GamepadService::class.java).also { intent ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
-            }
-        }
+        // The service is only bound here. It goes foreground in startSession(),
+        // after Bluetooth permissions are granted: starting a connectedDevice
+        // foreground service before that throws on Android 14+ (launch crash).
 
         setContent {
             MacGamepadTheme {
                 val vm: GamepadViewModel = viewModel()
                 viewModelRef = vm
+                val hapticsOn by vm.hapticEnabled.collectAsState()
+                val systemHaptics = LocalHapticFeedback.current
+                CompositionLocalProvider(
+                    LocalHapticFeedback provides if (hapticsOn) systemHaptics else NoHapticFeedback
+                ) {
 
                 // Sync service if bound late
                 LaunchedEffect(gamepadService) {
@@ -281,6 +286,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                } // CompositionLocalProvider
             }
         }
     }
@@ -305,13 +311,30 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         Log.d(TAG, "Permission request results: $results")
-        val bluetoothGranted = requiredPermissions.all { results[it] == true }
+        val bluetoothGranted = requiredPermissions.all {
+            results[it] == true ||
+                ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
         if (bluetoothGranted) {
             Log.i(TAG, "Required Bluetooth permissions granted from dialog")
             onPermissionsGranted()
         } else {
-            val denied = requiredPermissions.filter { results[it] != true }
+            val denied = requiredPermissions.filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
             Log.e(TAG, "Required Bluetooth permissions denied: $denied")
+            // If Android won't show the dialog again, the only way is app settings.
+            val blocked = denied.none { shouldShowRequestPermissionRationale(it) }
+            if (blocked) {
+                viewModelRef?.reportError(
+                    "Bluetooth permission is blocked. Opening settings: allow \"Nearby devices\", then tap Connect again."
+                )
+                openAppSettings()
+            } else {
+                viewModelRef?.reportError(
+                    "MacGamepad needs the \"Nearby devices\" (Bluetooth) permission to work as a controller."
+                )
+            }
         }
     }
 
@@ -331,7 +354,7 @@ class MainActivity : ComponentActivity() {
 
         Log.d(TAG, "Checking permissions. Missing required: $missingRequired, All to request: $allToRequest")
 
-        if (missingRequired.isEmpty()) {
+        if (missingRequired.isEmpty() && allToRequest.isEmpty()) {
             Log.i(TAG, "Required Bluetooth permissions already granted")
             onPermissionsGranted()
         } else {
@@ -355,15 +378,37 @@ class MainActivity : ComponentActivity() {
 
     private fun onPermissionsGranted() {
         Log.i(TAG, "onPermissionsGranted() called, requesting discoverability...")
-        // Request discoverability so the phone appears in the Mac's Bluetooth scan
+        // Request discoverability so the phone appears in the Mac's Bluetooth scan.
+        // This dialog also turns Bluetooth on if it is off.
         val discoverableIntent = Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
             putExtra(android.bluetooth.BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
         }
-        discoverableLauncher.launch(discoverableIntent)
+        try {
+            discoverableLauncher.launch(discoverableIntent)
+        } catch (e: Exception) {
+            // Some ROMs have no activity for this intent; connect without it.
+            Log.w(TAG, "Discoverability request unavailable", e)
+            viewModelRef?.initializeBluetooth()
+        }
+    }
+
+    private fun openAppSettings() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not open app settings", e)
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         stopStateCollection()
     }
+}
+
+/** Used when the user turns haptics off in Settings. */
+private object NoHapticFeedback : HapticFeedback {
+    override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) = Unit
 }

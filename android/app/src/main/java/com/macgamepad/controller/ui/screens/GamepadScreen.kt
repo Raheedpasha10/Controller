@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
+import com.macgamepad.controller.ui.components.pressAndRelease
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -164,6 +165,13 @@ fun GamepadScreen(
     fun updateInput(transform: InputState.() -> InputState) {
         inputState = inputState.transform()
         onInputChanged(inputState)
+    }
+
+    // When this screen leaves (back, disconnect, rotation to another screen),
+    // release every control so nothing stays held on the Mac.
+    val latestOnInputChanged by rememberUpdatedState(onInputChanged)
+    DisposableEffect(Unit) {
+        onDispose { latestOnInputChanged(InputState()) }
     }
 
     // Helper to read component values with safe defaults
@@ -337,7 +345,7 @@ fun GamepadScreen(
                                     .clip(CircleShape)
                                     .background(Brush.radialGradient(listOf(Color(0xFF22C55E), Color(0xFF0A4A0A))))
                                     .border(1.dp, Color(0xFF22C55E).copy(alpha = 0.4f), CircleShape)
-                                    .clickable { updateInput { copy(buttonHome = true) } },
+                                    .pressAndRelease { pressed -> updateInput { copy(buttonHome = pressed) } },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("X", color = Color.White, fontWeight = FontWeight.Black, fontSize = 11.sp)
@@ -350,7 +358,7 @@ fun GamepadScreen(
                                     .clip(CircleShape)
                                     .background(Brush.radialGradient(listOf(Color(0xFF1C2338), Color(0xFF0E1020))))
                                     .border(1.dp, skin.accent.copy(alpha = 0.35f), CircleShape)
-                                    .clickable { updateInput { copy(buttonHome = true) } },
+                                    .pressAndRelease { pressed -> updateInput { copy(buttonHome = pressed) } },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("⌂", color = skin.accent, fontWeight = FontWeight.Bold, fontSize = 10.sp)

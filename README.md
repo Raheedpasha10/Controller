@@ -57,28 +57,36 @@ sequenceDiagram
 ## Technical Details
 
 ### SDP Descriptor Registration
-MacGamepad defines a custom HID report descriptor matching console specifications. This descriptor is registered with the Android Bluetooth stack when initializing the SDP record. macOS interprets the incoming reports as native hardware events:
+MacGamepad registers one HID report descriptor with the Android Bluetooth stack: a keyboard (Report ID 1), a mouse (Report ID 2) and a gamepad (Report ID 3).
+
+The gamepad report is laid out for the browser Gamepad API. Chrome on macOS gives a generic Bluetooth gamepad no vendor-specific mapping and builds the Gamepad object directly from HID usages (`axes[usage - 0x30]`, `buttons[button - 1]`), so the usages are chosen to land on the W3C "standard gamepad" indices:
+
+| Bytes | Field | Gamepad API |
+| :--- | :--- | :--- |
+| 0-7 | Left X, Left Y, Right X, Right Y (int16, usages X, Y, Z, Rx) | `axes[0..3]` |
+| 8-9 | L2, R2 analog (uint8, usages Ry, Rz) | `axes[4..5]` |
+| 10-12 | 17 buttons in standard order, then 7 padding bits | `buttons[0..16]` |
 
 ```kotlin
-// Packets are formatted into a standard 16-bit bitmask in InputModel.kt
-fun buttonBitmask(): Int {
+// InputModel.kt: bit N is reported as HID button N+1, i.e. gamepad.buttons[N]
+fun standardButtonBitmask(): Int {
     var mask = 0
     if (buttonA) mask = mask or (1 shl 0)
-    if (buttonB) mask = mask or (1 shl 1)
-    if (buttonX) mask = mask or (1 shl 2)
-    if (buttonY) mask = mask or (1 shl 3)
-    // ... maps to standard OS controller bits
+    // ... B, X, Y, L1, R1, L2, R2, Select, Start, L3, R3,
+    // D-pad Up/Down/Left/Right (12-15), Home (16)
     return mask
 }
 ```
 
-### High-Frequency Low-Latency Loop
-The Bluetooth HID service runs a loop executing every **8ms (125Hz)**. Joystick inputs undergo deadzone threshold filtering and exponential response-curve scaling to offer precision aiming matching hardware controllers.
+The D-pad is reported as buttons 12-15 rather than a hat switch, because that is where browser games and SDL's Emscripten mapping look for it.
 
-### Transition-Priority Throttling
-To guarantee zero-input drift without choking the Bluetooth queue:
-* Standard continuous events (sliding analogs) are throttled to run within the 8ms window.
-* Release events (returning joysticks to center, or releasing pressed buttons) immediately trigger transmission, preventing values from getting "stuck" due to dropped network frames.
+### Low-Latency Sender
+All reports are sent from one dedicated thread. Touch input only stores the newest state and wakes that thread, so:
+* the latest state is always delivered, including releases (sticks returning to center, buttons let go), so nothing stays "stuck";
+* reports are spaced at least 8 ms apart (125 Hz max) so the Bluetooth queue never saturates;
+* while idle, a keep-alive report is sent every 200 ms.
+
+Joystick inputs undergo deadzone filtering and exponential response-curve scaling for precise aiming.
 
 ---
 
