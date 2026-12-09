@@ -34,6 +34,8 @@ fun VirtualStick(
     onValueChange: (Float, Float) -> Unit = { _, _ -> }
 ) {
     var thumbOffset by remember { mutableStateOf(Offset.Zero) }
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+    val latestDeadZone by rememberUpdatedState(deadZone)
     var isDragging by remember { mutableStateOf(false) }
     var hasLeftDeadZone by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
@@ -47,7 +49,7 @@ fun VirtualStick(
     Canvas(
         modifier = modifier
             .size(size)
-            .pointerInput(size, deadZone, onValueChange) {
+            .pointerInput(sizePx) {
                 awaitPointerEventScope {
                     var activePointerId: PointerId? = null
                     
@@ -86,7 +88,7 @@ fun VirtualStick(
 
                             // Normalized distance: 0.0 at center, 1.0 at maximum travel bounds
                             val normalizedDistance = (clampedRadius / activeRadiusLimit).coerceIn(0f, 1f)
-                            val leftDz = normalizedDistance > deadZone
+                            val leftDz = normalizedDistance > latestDeadZone
                             
                             if (leftDz && !hasLeftDeadZone) {
                                 hasLeftDeadZone = true
@@ -98,7 +100,7 @@ fun VirtualStick(
                             // Calculate calibrated output
                             val outputDistance = if (leftDz) {
                                 // Linear rescale outside the deadzone: maps (deadZone..1.0) to (0.0..1.0)
-                                val rescaled = (normalizedDistance - deadZone) / (1f - deadZone)
+                                val rescaled = (normalizedDistance - latestDeadZone) / (1f - latestDeadZone).coerceAtLeast(0.01f)
                                 // Apply exponential calibration curve (curve power > 1.0 reduces sensitivity near deadzone)
                                 rescaled.pow(responseCurvePower).coerceIn(0f, 1f)
                             } else {
@@ -108,14 +110,14 @@ fun VirtualStick(
                             val targetX = cos(angle) * outputDistance
                             val targetY = sin(angle) * outputDistance
 
-                            onValueChange(targetX, targetY)
+                            latestOnValueChange(targetX, targetY)
                         } else {
                             // Touch released or pointer cancelled: snap stick back to zero instantly
                             activePointerId = null
                             isDragging = false
                             hasLeftDeadZone = false
                             thumbOffset = Offset.Zero
-                            onValueChange(0f, 0f)
+                            latestOnValueChange(0f, 0f)
                         }
                     }
                 }

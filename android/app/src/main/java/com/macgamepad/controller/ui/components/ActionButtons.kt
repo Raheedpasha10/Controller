@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.composed
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
@@ -34,13 +35,14 @@ fun ActionButton(
     onPressChanged: (Boolean) -> Unit = {}
 ) {
     var isPressed by remember { mutableStateOf(false) }
+    val latestOnPressChanged by rememberUpdatedState(onPressChanged)
     val haptic = LocalHapticFeedback.current
     val textMeasurer = rememberTextMeasurer()
 
     Canvas(
         modifier = modifier
             .size(buttonSize)
-            .pointerInput(buttonSize, onPressChanged) {
+            .pointerInput(Unit) {
                 // Immediate low-latency touch handler bypassing drag slop
                 awaitPointerEventScope {
                     while (true) {
@@ -50,13 +52,13 @@ fun ActionButton(
                             change.consume()
                             if (!isPressed) {
                                 isPressed = true
-                                onPressChanged(true)
+                                latestOnPressChanged(true)
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                         } else {
                             if (isPressed) {
                                 isPressed = false
-                                onPressChanged(false)
+                                latestOnPressChanged(false)
                             }
                         }
                     }
@@ -279,11 +281,12 @@ private fun DPadArm(
     onPressChanged: (Boolean) -> Unit = {}
 ) {
     var isPressed by remember { mutableStateOf(false) }
+    val latestOnPressChanged by rememberUpdatedState(onPressChanged)
     val textMeasurer = rememberTextMeasurer()
 
     Canvas(
         modifier = modifier
-            .pointerInput(onPressChanged) {
+            .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent()
@@ -292,12 +295,12 @@ private fun DPadArm(
                             change.consume()
                             if (!isPressed) {
                                 isPressed = true
-                                onPressChanged(true)
+                                latestOnPressChanged(true)
                             }
                         } else {
                             if (isPressed) {
                                 isPressed = false
-                                onPressChanged(false)
+                                latestOnPressChanged(false)
                             }
                         }
                     }
@@ -351,12 +354,13 @@ fun ShoulderButton(
     onPressChanged: (Boolean) -> Unit = {}
 ) {
     var isPressed by remember { mutableStateOf(false) }
+    val latestOnPressChanged by rememberUpdatedState(onPressChanged)
     val textMeasurer = rememberTextMeasurer()
 
     Canvas(
         modifier = modifier
             .size(75.dp, 36.dp)
-            .pointerInput(onPressChanged) {
+            .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent()
@@ -365,12 +369,12 @@ fun ShoulderButton(
                             change.consume()
                             if (!isPressed) {
                                 isPressed = true
-                                onPressChanged(true)
+                                latestOnPressChanged(true)
                             }
                         } else {
                             if (isPressed) {
                                 isPressed = false
-                                onPressChanged(false)
+                                latestOnPressChanged(false)
                             }
                         }
                     }
@@ -461,12 +465,13 @@ fun SystemButton(
     onPressChanged: (Boolean) -> Unit = {}
 ) {
     var isPressed by remember { mutableStateOf(false) }
+    val latestOnPressChanged by rememberUpdatedState(onPressChanged)
     val textMeasurer = rememberTextMeasurer()
 
     Canvas(
         modifier = modifier
             .size(width, height)
-            .pointerInput(width, height, onPressChanged) {
+            .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent()
@@ -475,12 +480,12 @@ fun SystemButton(
                             change.consume()
                             if (!isPressed) {
                                 isPressed = true
-                                onPressChanged(true)
+                                latestOnPressChanged(true)
                             }
                         } else {
                             if (isPressed) {
                                 isPressed = false
-                                onPressChanged(false)
+                                latestOnPressChanged(false)
                             }
                         }
                     }
@@ -523,5 +528,28 @@ fun SystemButton(
                 (size.height - textLayout.size.height) / 2f
             )
         )
+    }
+}
+
+/**
+ * Reports press (true) and release (false) for a plain composable, with no
+ * touch slop. Used for buttons drawn as Boxes (Home), which previously used
+ * clickable{} and never sent a release, leaving Home held forever.
+ */
+fun Modifier.pressAndRelease(onPressChanged: (Boolean) -> Unit): Modifier = composed {
+    val latest by rememberUpdatedState(onPressChanged)
+    pointerInput(Unit) {
+        awaitPointerEventScope {
+            var down = false
+            while (true) {
+                val event = awaitPointerEvent()
+                val anyPressed = event.changes.any { it.pressed }
+                event.changes.forEach { if (it.pressed) it.consume() }
+                if (anyPressed != down) {
+                    down = anyPressed
+                    latest(anyPressed)
+                }
+            }
+        }
     }
 }

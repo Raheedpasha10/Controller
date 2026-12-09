@@ -108,15 +108,27 @@ class GamepadViewModel(application: Application) : AndroidViewModel(application)
             _errorMessage.value = service.btService.errorMessage.value
             _pairedDevices.value = service.btService.getBondedDevices()
 
-            val savedMode = prefs.getString(KEY_MODE, GamepadService.Companion.Mode.GAMEPAD.name)
-                ?.let { GamepadService.Companion.Mode.valueOf(it) }
+            val savedMode = prefs.getString(KEY_MODE, null)
+                ?.let { name -> GamepadService.Companion.Mode.entries.firstOrNull { it.name == name } }
                 ?: GamepadService.Companion.Mode.GAMEPAD
             _mode.value = savedMode
             service.setMode(savedMode)
 
-            service.updatePreferences(_sensitivity.value, _deadZone.value, _gyroEnabled.value)
+            pushPreferences()
             updateTargetDeviceName()
         }
+    }
+
+    private fun pushPreferences() {
+        _gamepadService.value?.updatePreferences(
+            _sensitivity.value, _deadZone.value, _gyroEnabled.value, _autoReconnect.value
+        )
+    }
+
+    /** Show an error on the connection screen (e.g. Bluetooth permission denied). */
+    fun reportError(message: String) {
+        _errorMessage.value = message
+        _gamepadService.value?.btService?.reportError(message)
     }
 
     private fun updateTargetDeviceName() {
@@ -219,13 +231,13 @@ class GamepadViewModel(application: Application) : AndroidViewModel(application)
     fun setSensitivity(value: Float) {
         _sensitivity.value = value
         prefs.edit().putFloat("pref_sensitivity", value).apply()
-        _gamepadService.value?.updatePreferences(value, _deadZone.value, _gyroEnabled.value)
+        pushPreferences()
     }
 
     fun setDeadZone(value: Float) {
         _deadZone.value = value
         prefs.edit().putFloat("pref_deadzone", value).apply()
-        _gamepadService.value?.updatePreferences(_sensitivity.value, value, _gyroEnabled.value)
+        pushPreferences()
     }
 
     fun setHapticsIntensity(value: Float) {
@@ -241,12 +253,13 @@ class GamepadViewModel(application: Application) : AndroidViewModel(application)
     fun setGyroEnabled(value: Boolean) {
         _gyroEnabled.value = value
         prefs.edit().putBoolean("pref_gyro", value).apply()
-        _gamepadService.value?.updatePreferences(_sensitivity.value, _deadZone.value, value)
+        pushPreferences()
     }
 
     fun setAutoReconnect(value: Boolean) {
         _autoReconnect.value = value
         prefs.edit().putBoolean("pref_auto_reconnect", value).apply()
+        pushPreferences()
     }
 
     fun setVibrationEnabled(value: Boolean) {
@@ -358,50 +371,13 @@ class GamepadViewModel(application: Application) : AndroidViewModel(application)
         return map
     }
 
-    // Throttle input reports to ~120 Hz (8ms min interval) to prevent BT queue buildup
-    private var lastInputReportTime = 0L
-    private var lastState: InputState? = null
-
+    /**
+     * Forward the latest input state. The service keeps only the newest state
+     * and a single sender thread paces reports, so nothing is dropped here
+     * (the old time-based throttle could drop the final stick position).
+     */
     fun onInputChanged(state: InputState) {
-        val now = System.currentTimeMillis()
-        var isReleaseTransition = false
-        val prev = lastState
-        if (prev != null) {
-            // Sticks returning to zero
-            if (prev.leftStickX != 0f && state.leftStickX == 0f) isReleaseTransition = true
-            if (prev.leftStickY != 0f && state.leftStickY == 0f) isReleaseTransition = true
-            if (prev.rightStickX != 0f && state.rightStickX == 0f) isReleaseTransition = true
-            if (prev.rightStickY != 0f && state.rightStickY == 0f) isReleaseTransition = true
-            
-            // Buttons transitioning from pressed to released
-            if (prev.buttonA && !state.buttonA) isReleaseTransition = true
-            if (prev.buttonB && !state.buttonB) isReleaseTransition = true
-            if (prev.buttonX && !state.buttonX) isReleaseTransition = true
-            if (prev.buttonY && !state.buttonY) isReleaseTransition = true
-            if (prev.buttonL1 && !state.buttonL1) isReleaseTransition = true
-            if (prev.buttonR1 && !state.buttonR1) isReleaseTransition = true
-            if (prev.buttonL3 && !state.buttonL3) isReleaseTransition = true
-            if (prev.buttonR3 && !state.buttonR3) isReleaseTransition = true
-            if (prev.buttonStart && !state.buttonStart) isReleaseTransition = true
-            if (prev.buttonSelect && !state.buttonSelect) isReleaseTransition = true
-            if (prev.buttonHome && !state.buttonHome) isReleaseTransition = true
-            
-            // Triggers returning to zero
-            if (prev.leftTrigger != 0f && state.leftTrigger == 0f) isReleaseTransition = true
-            if (prev.rightTrigger != 0f && state.rightTrigger == 0f) isReleaseTransition = true
-            
-            // D-Pad returning to center
-            if ((prev.dpadUp || prev.dpadDown || prev.dpadLeft || prev.dpadRight) &&
-                (!state.dpadUp && !state.dpadDown && !state.dpadLeft && !state.dpadRight)) {
-                isReleaseTransition = true
-            }
-        }
-        lastState = state
-
-        if (isReleaseTransition || now - lastInputReportTime >= 4L) {
-            lastInputReportTime = now
-            _gamepadService.value?.updateInputState(state)
-        }
+        _gamepadService.value?.updateInputState(state)
     }
 
     fun onMouseMoved(dx: Float, dy: Float) {
